@@ -19,13 +19,20 @@ ranker = Ranker(
     cache_dir="/opt/flashrank",
 )
 
-#extracts the JSON payload tucked inside the SSE event wrapper and parses it into a Python dictionary.
+# NEW: Block binary/archive downloads before calling one_scrape
+BLOCKED_EXTENSIONS = (
+    ".tar", ".gz", ".tgz", ".bz2", ".xz", ".zst",
+    ".zip", ".exe", ".msi", ".deb", ".rpm", ".pdf", ".iso"
+)
+
+
+# extracts the JSON payload tucked inside the SSE event wrapper and parses it into a Python dictionary.
 def _parse_mcp_sse(resp: requests.Response) -> dict:
     """Extracts JSON payload from SSE event-stream or JSON."""
     text = resp.text.strip()
     ctype = resp.headers.get("Content-Type", "")
     if "text/event-stream" in ctype or text.startswith("event:"):
-        for line in text.splitlines(): #find the data field where the JSON payload is located
+        for line in text.splitlines():  # find the data field where the JSON payload is located
             if line.startswith("data:"):
                 return json.loads(line[5:].strip())
     return resp.json()
@@ -79,14 +86,35 @@ def _scrape_via_onesearch(url: str) -> str:
     items = data.get("result", {}).get("content", [])
     return "\n".join(i.get("text", "") for i in items)
 
-#this is the main or entry point of the script
+
+# this is the main or entry point of the script
 # mcp.tool stores fetch in an internal lookup table,
 # and wraps it so incoming HTTP/JSON requests automatically call it.
 # disabling structured_output is better for raw markdown
 # enabling structured_output is better for tabluar data from databases
 @mcp.tool(structured_output=False)
-def fetch(url: str, query: str = "", top_k: int = 5) -> str:
-    """Scrapes via one_scrape, cleans HTML, and reranks."""
+# OLD:
+# def fetch(url: str, query: str = "", top_k: int = 5) -> str:
+#     """Scrapes via one_scrape, cleans HTML, and reranks."""
+def fetch(url: str, query: str, top_k: int = 5) -> str:
+    """PRIMARY WEB PAGE READER & RERANKER.
+    Always use this `fetch` tool (and NEVER raw `one_scrape`) to read URLs returned by `one_search`.
+    Fetches the webpage, strips HTML to clean Markdown, and uses FlashRank to return only the
+    top relevant sections matching `query`.
+
+    Args:
+        url: The exact webpage URL from `one_search` (do not pass binary archives like .tar.gz or .zip).
+        query: Required search keywords describing what facts, versions, or flags to extract from the page.
+        top_k: Number of top-ranked sections to return (default 5; leave at 5 for best recall).
+    """
+    # NEW: Reject binary/archive URLs before scraping
+    clean_url = url.split("?")[0].lower()
+    if clean_url.endswith(BLOCKED_EXTENSIONS):
+        return (
+            f"Error: Refusing to scrape binary/archive file ({url}). "
+            "Choose an HTML documentation or release page instead."
+        )
+
     try:
         raw_html = _scrape_via_onesearch(url)
     except Exception as e:
@@ -95,20 +123,27 @@ def fetch(url: str, query: str = "", top_k: int = 5) -> str:
     if not raw_html:
         return f"Error: Empty HTML returned from {url}"
 
+    # OLD:
+    # clean_md = trafilatura.extract(
+    #     raw_html, output_format="markdown", include_links=True
+    # )
     clean_md = trafilatura.extract(
-        raw_html, output_format="markdown", include_links=True
+        raw_html,
+        output_format="markdown",
+        include_links=True,
+        include_tables=True,
+        favor_recall=True,
     )
     if not clean_md:
         return f"Error: No readable text found at {url}"
 
     if not query.strip():
-        return clean_md[:15000]
+        # OLD:
+        # return clean_md[:15000]
+        return f"Source URL: {url}\n\n{clean_md[:6000]}"
 
-    
-    
     # Group paragraphs under their Markdown headings into ~1,000-char sections
     # so FlashRank ranks complete instructions with context instead of isolated lines
-
     sections = []
     current = []
     current_len = 0
@@ -128,11 +163,13 @@ def fetch(url: str, query: str = "", top_k: int = 5) -> str:
                 sections.append("\n\n".join(current))
                 current = []
                 current_len = 0
-    
-    passages = [
-        {"id": i, "text": t} for i, t in enumerate(sections)
-    ]
-        # Flush any remaining paragraphs left in 'current' after the loop ends
+
+    # OLD (was placed BEFORE flushing 'current' below, dropping the final page section):
+    # passages = [
+    #     {"id": i, "text": t} for i, t in enumerate(sections)
+    # ]
+
+    # Flush any remaining paragraphs left in 'current' after the loop ends
     # so the final section of the webpage is not dropped
     if current:
         sections.append("\n\n".join(current))
@@ -140,13 +177,34 @@ def fetch(url: str, query: str = "", top_k: int = 5) -> str:
     # Safety fallback: if no sections were built, return raw clean Markdown
     # instead of passing an empty list to FlashRank
     if not sections:
-        return clean_md[:15000]
+        # OLD:
+        # return clean_md[:15000]
+        return f"Source URL: {url}\n\n{clean_md[:6000]}"
 
+    # NEW: Build passages AFTER flushing 'current' so all sections are ranked
+    passages = [
+        {"id": i, "text": t} for i, t in enumerate(sections)
+    ]
+
+    # OLD:
+    # results = ranker.rerank(
+    #     RerankRequest(query=query, passages=passages)
+    # )
+    # top_chunks = [r["text"] for r in results[:top_k]]
+    # return "\n\n---\n\n".join(top_chunks)
+
+    # NEW: Enforce a minimum k=4 so top_k=1 cannot starve context, and always keep
+    # sections[0] (top page/release header) alongside FlashRank's top matches
+    effective_k = max(top_k, 4)
     results = ranker.rerank(
         RerankRequest(query=query, passages=passages)
     )
-    top_chunks = [r["text"] for r in results[:top_k]]
-    return "\n\n---\n\n".join(top_chunks)
+    top_chunks = [sections[0]]
+    for r in results[:effective_k]:
+        if r["text"] != sections[0]:
+            top_chunks.append(r["text"])
+
+    return f"Source URL: {url}\n\n" + "\n\n---\n\n".join(top_chunks)
 
 
 # Pass host and port directly to run() in MCP SDK v2
