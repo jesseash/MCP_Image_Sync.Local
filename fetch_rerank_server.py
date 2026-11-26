@@ -19,7 +19,7 @@ ranker = Ranker(
     cache_dir="/opt/flashrank",
 )
 
-# NEW: Block binary/archive downloads before calling one_scrape
+# Block binary/archive downloads before calling one_scrape
 BLOCKED_EXTENSIONS = (
     ".tar", ".gz", ".tgz", ".bz2", ".xz", ".zst",
     ".zip", ".exe", ".msi", ".deb", ".rpm", ".pdf", ".iso"
@@ -93,9 +93,6 @@ def _scrape_via_onesearch(url: str) -> str:
 # disabling structured_output is better for raw markdown
 # enabling structured_output is better for tabluar data from databases
 @mcp.tool(structured_output=False)
-# OLD:
-# def fetch(url: str, query: str = "", top_k: int = 5) -> str:
-#     """Scrapes via one_scrape, cleans HTML, and reranks."""
 def fetch(url: str, query: str, top_k: int = 5) -> str:
     """PRIMARY WEB PAGE READER & RERANKER.
     Always use this `fetch` tool (and NEVER raw `one_scrape`) to read URLs returned by `one_search`.
@@ -107,7 +104,6 @@ def fetch(url: str, query: str, top_k: int = 5) -> str:
         query: Required search keywords describing what facts, versions, or flags to extract from the page.
         top_k: Number of top-ranked sections to return (default 5; leave at 5 for best recall).
     """
-    # NEW: Reject binary/archive URLs before scraping
     clean_url = url.split("?")[0].lower()
     if clean_url.endswith(BLOCKED_EXTENSIONS):
         return (
@@ -123,10 +119,6 @@ def fetch(url: str, query: str, top_k: int = 5) -> str:
     if not raw_html:
         return f"Error: Empty HTML returned from {url}"
 
-    # OLD:
-    # clean_md = trafilatura.extract(
-    #     raw_html, output_format="markdown", include_links=True
-    # )
     clean_md = trafilatura.extract(
         raw_html,
         output_format="markdown",
@@ -139,72 +131,66 @@ def fetch(url: str, query: str, top_k: int = 5) -> str:
 
     if not query.strip():
         # OLD:
-        # return clean_md[:15000]
-        return f"Source URL: {url}\n\n{clean_md[:6000]}"
+        # return f"Source URL: {url}\n\n{clean_md[:6000]}"
+        return f"Source URL: {url}\n\n{clean_md[:12000]}"
 
-    # Group paragraphs under their Markdown headings into ~1,000-char sections
-    # so FlashRank ranks complete instructions with context instead of isolated lines
-    sections = []
-    current = []
-    current_len = 0
-
+    # Split on double newlines first, then break oversized blocks (such as multi-decade
+    # Markdown tables) on single newlines so FlashRank can filter individual rows
+    raw_blocks = []
     for block in clean_md.split("\n\n"):
         block = block.strip()
         if not block:
             continue
+        if len(block) > 1000:
+            raw_blocks.extend(
+                line.strip() for line in block.splitlines() if line.strip()
+            )
+        else:
+            raw_blocks.append(block)
+
+    sections = []
+    current = []
+    current_len = 0
+
+    for block in raw_blocks:
         if block.startswith("#") and current_len > 250:
-            sections.append("\n\n".join(current))
+            sections.append("\n".join(current))
             current = [block]
             current_len = len(block)
         else:
             current.append(block)
             current_len += len(block)
             if current_len >= 1000:
-                sections.append("\n\n".join(current))
+                sections.append("\n".join(current))
                 current = []
                 current_len = 0
 
-    # OLD (was placed BEFORE flushing 'current' below, dropping the final page section):
-    # passages = [
-    #     {"id": i, "text": t} for i, t in enumerate(sections)
-    # ]
-
-    # Flush any remaining paragraphs left in 'current' after the loop ends
-    # so the final section of the webpage is not dropped
+    # Flush remaining lines so the final chunk is included in ranking
     if current:
-        sections.append("\n\n".join(current))
+        sections.append("\n".join(current))
 
-    # Safety fallback: if no sections were built, return raw clean Markdown
-    # instead of passing an empty list to FlashRank
     if not sections:
         # OLD:
-        # return clean_md[:15000]
-        return f"Source URL: {url}\n\n{clean_md[:6000]}"
+        # return f"Source URL: {url}\n\n{clean_md[:6000]}"
+        return f"Source URL: {url}\n\n{clean_md[:12000]}"
 
-    # NEW: Build passages AFTER flushing 'current' so all sections are ranked
-    passages = [
-        {"id": i, "text": t} for i, t in enumerate(sections)
-    ]
-
-    # OLD:
-    # results = ranker.rerank(
-    #     RerankRequest(query=query, passages=passages)
-    # )
-    # top_chunks = [r["text"] for r in results[:top_k]]
-    # return "\n\n---\n\n".join(top_chunks)
-
-    # NEW: Enforce a minimum k=4 so top_k=1 cannot starve context, and always keep
-    # sections[0] (top page/release header) alongside FlashRank's top matches
     effective_k = max(top_k, 4)
-    results = ranker.rerank(
-        RerankRequest(query=query, passages=passages)
-    )
+    passages = [{"id": i, "text": t} for i, t in enumerate(sections)]
+    results = ranker.rerank(RerankRequest(query=query, passages=passages))
+
+    # Always keep sections[0] (top page/table header) + FlashRank's top matches
     top_chunks = [sections[0]]
     for r in results[:effective_k]:
         if r["text"] != sections[0]:
             top_chunks.append(r["text"])
 
-    return f"Source URL: {url}\n\n" + "\n\n---\n\n".join(top_chunks)
+    # OLD:
+    # output = f"Source URL: {url}\n\n" + "\n\n---\n\n".join(top_chunks)
+    # return output[:6000]
+
+    # NEW: Increased to 12,000 chars (~3,000 tokens) for qwen3:8b at num_ctx 32768
+    output = f"Source URL: {url}\n\n" + "\n\n---\n\n".join(top_chunks)
+    return output[:12000]
 
 
 # Pass host and port directly to run() in MCP SDK v2
